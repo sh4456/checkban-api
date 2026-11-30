@@ -1,0 +1,17 @@
+{
+  "name": "checkban-api",
+  "type": "module",
+  "version": "1.0.0",
+  "description": "WhatsApp number ban-status API, powered by bail-lite's checkBanStatus",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "fastify": "^5.2.1",
+    "libsignal": "^6.0.0"
+  }
+}
