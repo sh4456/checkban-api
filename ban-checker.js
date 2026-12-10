@@ -109,7 +109,6 @@ const makeRegistrationParams = (countryCode, nationalNumber) => {
         simnum: '1', hasinrc: '1',
         pid: String(Math.floor(Math.random() * 1000)),
         id: urlHex(randomBytes(16)),
-        backup_token: urlHex(randomBytes(32)),
         token: Buffer.from(md5(Buffer.concat([MOBILE_TOKEN, Buffer.from(nationalNumber)]))).toString('hex')
     };
 };
@@ -202,58 +201,108 @@ const extractServiceData = (body) => {
     };
 };
 
+const toIso = (seconds) => {
+    const n = Number(seconds);
+    return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : null;
+};
+
+// Normalise WhatsApp's verdict fields once, so every branch reads the same values.
+const readVerdict = (body) => {
+    const data = body && typeof body === 'object' ? body : {};
+    return {
+        reason: String(data.reason || data.error || '').toLowerCase(),
+        statusField: String(data.status || '').toLowerCase(),
+        failureReason: String(data.failure_reason || '').toLowerCase(),
+        param: data.param || null,
+        appealToken: data.appeal_token || data.appealToken || data?.data?.appeal_token || null,
+        inAppBanAppeal: data.in_app_ban_appeal === 1 || data.in_app_ban_appeal === '1',
+        violationType: data.violation_type || data.violationType || null
+    };
+};
+
 export const checkBanStatus = async (number, options = {}) => {
     const normalized = normalizePhone(number, options);
     const params = makeRegistrationParams(normalized.countryCode, normalized.nationalNumber);
     const query = Object.entries(params).map(([key, value]) => `${key}=${urlEncode(value)}`).join('&');
     const { response, body, parsed } = await requestJson(`${MOBILE_REGISTRATION_ENDPOINT}/exist?${query}`);
     const diagnostic = options.diagnostic === true ? getDiagnostic(response, body) : null;
-    const reason = String(body?.reason || body?.error || body?.status || '').toLowerCase();
-    const appealToken = body?.appeal_token || body?.appealToken || body?.data?.appeal_token;
+    const v = readVerdict(body);
 
-    if (response.status === 429 || /rate.?limit|too many/.test(reason)) {
+    if (response.status === 429 || /rate.?limit|too.?many/.test(v.reason)) {
         return withDiagnostic(result(normalized.e164, 'rate_limited'), diagnostic);
     }
 
-    if (/blocked|official/.test(reason) && !appealToken) {
-        return withDiagnostic(result(normalized.e164, 'blocked', false, true), diagnostic);
-    }
-
-    if (appealToken || /banned|ban|temporar|perman/.test(reason)) {
-        const details = await getBanDetails(appealToken);
-        const banType = details?.ban_type || details?.banType || body?.ban_type || body?.banType || (reason.includes('perman') ? 'permanent' : 'temporary');
-        const banned = withDiagnostic(result(normalized.e164, 'banned', true, false, {
+    // ── BANNED. WhatsApp answers status=fail + reason=blocked + appeal_token (+ in_app_ban_appeal=1)
+    // for suspended accounts. This must be tested BEFORE any "looks fine" branch, otherwise a
+    // suspended number is reported as active.
+    if (v.appealToken || v.inAppBanAppeal || /banned|ban\b|temporar|perman/.test(v.reason)) {
+        const details = v.appealToken ? await getBanDetails(v.appealToken) : null;
+        const banType = body?.ban_type || body?.banType
+            || (v.reason.includes('perman') ? 'permanent'
+                : v.reason.includes('temporar') ? 'temporary'
+                : 'banned');
+        return withDiagnostic(result(normalized.e164, 'banned', true, false, {
             banType,
-            violationType:    body?.violation_type || body?.violationType || null,
-            violationReason:  body?.violation_reason || body?.violationReason || null,
-            canAppeal:        String(banType).toLowerCase() !== 'permanent',
-            appealToken:      appealToken || null,
-            banTime:          details?.ban_time || details?.banTime || null,
-            banDate:          details?.ban_date || details?.banDate || null,
-            appealStatus:     details?.appeal_status || details?.appealStatus || null,
-            appealCreatedAt:  details?.appeal_created_at || details?.appealCreatedAt || null
+            banStatus: details?.status || null,
+            violationType: v.violationType,
+            violationReason: body?.violation_reason || body?.violationReason || null,
+            canAppeal: Boolean(v.appealToken) && String(banType).toLowerCase() !== 'permanent',
+            appealToken: v.appealToken,
+            banTime: toIso(details?.ban_time),
+            banTimestamp: details?.ban_time ?? null,
+            appealCreatedAt: toIso(details?.appeal_creation_time),
+            appealStatus: details?.appeal_status || details?.status || null
         }), diagnostic);
-        return banned;
     }
 
-    if (/not.?registered|does.?not.?exist|unregistered|invalid_number/.test(reason)) {
-        return withDiagnostic(result(normalized.e164, 'not_registered'), diagnostic);
-    }
-
-    if (isRegistrationPrecheck(body)) {
-        const serviceData = extractServiceData(body);
-        const out = result(normalized.e164, 'active');
-        out.serviceData = serviceData;
+    // ── Request itself was malformed: we learned NOTHING about this number.
+    // Never report 'active' here (this is what the old body.login fallback did).
+    if (v.reason === 'bad_param') {
+        const invalidNational = v.param === 'in';
+        const out = result(normalized.e164, invalidNational ? 'invalid_number' : 'error', false, false, {
+            error: invalidNational
+                ? 'WhatsApp rejected the national number (wrong length for this country code)'
+                : `WhatsApp rejected request param "${v.param || 'unknown'}" (${v.failureReason || 'bad_format'})`,
+            param: v.param || null
+        });
         return withDiagnostic(out, diagnostic);
     }
 
-    if (response.ok && parsed && (!reason || /^(ok|sent|active|registered|exists|exist)$/.test(reason))) {
+    if (v.reason === 'format_wrong' || /invalid.?number|bad.?format/.test(v.reason)) {
+        return withDiagnostic(result(normalized.e164, 'invalid_number'), diagnostic);
+    }
+
+    // Device/IP-level block without an appeal token (not an account ban)
+    if (/blocked|official/.test(v.reason)) {
+        return withDiagnostic(result(normalized.e164, 'blocked', false, true), diagnostic);
+    }
+
+    // ── Well-formed but not on WhatsApp: reason=incorrect together with the registration
+    // precheck body (sms/voice/email eligibility). The old code called this 'active'.
+    if (/not.?registered|does.?not.?exist|unregistered|incorrect|not.?found|no.?routes/.test(v.reason)) {
+        const out = result(normalized.e164, 'not_registered');
+        if (isRegistrationPrecheck(body)) out.serviceData = extractServiceData(body);
+        return withDiagnostic(out, diagnostic);
+    }
+
+    if (v.statusField === 'ok') {
         return withDiagnostic(result(normalized.e164, 'active'), diagnostic);
     }
 
-    if (response.ok && body?.login) {
+    if (isRegistrationPrecheck(body) && !v.reason) {
+        const out = result(normalized.e164, 'active');
+        out.serviceData = extractServiceData(body);
+        return withDiagnostic(out, diagnostic);
+    }
+
+    if (response.ok && parsed && (!v.reason || /^(ok|sent|active|registered|exists|exist)$/.test(v.reason))) {
         return withDiagnostic(result(normalized.e164, 'active'), diagnostic);
     }
 
-    return withDiagnostic(result(normalized.e164, 'unknown'), diagnostic);
+    // Honest failure instead of a guess
+    return withDiagnostic(result(normalized.e164, 'unknown', false, false, {
+        reason: v.reason || null,
+        status: v.statusField || null,
+        httpStatus: response.status
+    }), diagnostic);
 };

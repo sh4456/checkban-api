@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import { checkBanStatus } from './ban-checker.js';
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' } });
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, trustProxy: ['127.0.0.1', '::1'] });
 
 // ── per-IP rate limit: protects against hammering (WhatsApp itself rate-limits this endpoint) ──
 const hits = new Map();
@@ -38,7 +38,7 @@ app.get('/health', async () => ({ status: 'ok' }));
 app.get('/', async () => ({
   service: 'checkban-api',
   usage: 'GET /api/checkban?number=254712345678[&diagnostic=true][&countryCode=254]',
-  statuses: 'active | banned | blocked | not_registered | rate_limited | unknown'
+  statuses: 'active | banned | blocked | not_registered | invalid_number | error | rate_limited | unknown'
 }));
 
 app.get('/api/checkban', async (req, reply) => {
